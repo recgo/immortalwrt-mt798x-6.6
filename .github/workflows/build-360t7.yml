@@ -1,10 +1,9 @@
 name: Build 360T7
 
-# 触发方式:
-#   1) 手动: Actions -> Build 360T7 -> Run workflow（可临时改设备/追加配置）
-#   2) 推送: 改动 build.sh / configs / 本工作流文件时自动编译
-#   3) 定时: 每周六 02:00 (北京时间) 自动跟进上游更新
-#   4) 打 tag: 生成正式 Release
+# 触发方式: 仅手动
+#   Actions -> Build 360T7 -> Run workflow
+#   （可按需临时改设备 profile、追加 .config 片段）
+# 不会因 push / 定时自动编译，也不响应 tag 事件。
 on:
   workflow_dispatch:
     inputs:
@@ -16,22 +15,14 @@ on:
         description: '额外 .config 片段（可留空，每行一条，如 CONFIG_PACKAGE_curl=y）'
         required: false
         default: ''
-  push:
-    branches: [openwrt-24.10-6.6]
-    paths:
-      - '.github/workflows/build-360t7.yml'
-      - 'build.sh'
-      - 'configs/**'
-  schedule:
-    # UTC 18:00 周五 = 北京时间 02:00 周六
-    - cron: '0 18 * * 5'
 
 permissions:
   contents: write
 
+# 同一分支同时只跑一个构建；手动误点第二次时排队而不是取消正在跑的（避免白烧 1 小时）
 concurrency:
   group: build-360t7-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   DEVICE: ${{ github.event.inputs.device || 'qihoo_360t7' }}
@@ -89,7 +80,7 @@ jobs:
           EXTRA_CONFIG_TEXT: ${{ github.event.inputs.extra_config }}
         run: bash ./build.sh
 
-      - name: 上传构建产物
+      - name: 上传构建产物（临时，15 天过期）
         uses: actions/upload-artifact@v4
         with:
           name: immortalwrt-${{ env.DEVICE }}-${{ github.run_number }}
@@ -97,30 +88,29 @@ jobs:
           if-no-files-found: error
           retention-days: 15
 
-      # 非 tag 触发时，把固件同步到一个固定 tag 的预发布 Release，
-      # 这样下载链接长期有效（artifact 15 天后会过期）
-      - name: 更新滚动 Release (360t7-latest)
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      # 每次手动构建都新建一个独立的 Pre-release，不覆盖、不删除历史版本：
+      #   tag 形如 360t7-20261219-r13（日期 + 工作流运行序号）
+      #   旧版本一直保留在 Releases 列表里，可随时回刷
+      - name: 发布 Pre-release（每次新建，保留旧版）
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=360t7-latest
-          note="自动编译于 $(date '+%Y-%m-%d %H:%M') (北京时间)，源码提交 ${GITHUB_SHA:0:8}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" out/* --clobber
-            gh release edit "$tag" --notes "$note"
-          else
-            gh release create "$tag" out/* \
-              --prerelease --title "360T7 最新自动编译" --notes "$note"
-          fi
+          tag="360t7-$(date '+%Y%m%d')-r${GITHUB_RUN_NUMBER}"
+          title="360T7 $(date '+%Y-%m-%d %H:%M') (构建 #${GITHUB_RUN_NUMBER})"
+          note="$(cat <<EOF
+          手动触发构建，完成于 $(date '+%Y-%m-%d %H:%M') (北京时间)
+          设备: ${DEVICE}
+          源码提交: ${GITHUB_SHA:0:8}
 
-      - name: 创建正式 Release（打 tag 时）
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tag="${GITHUB_REF_NAME}"
+          刷机用 immortalwrt-mediatek-filogic-${DEVICE}-squashfs-sysupgrade.bin
+          （initramfs-kernel.bin 仅作临时内存系统/救砖验证，重启丢失）
+
+          校验: 见 SHA256SUMS.txt / sha256sums
+          EOF
+          )"
           gh release create "$tag" out/* \
-            --title "ImmortalWrt 360T7 ${tag}" \
-            --notes "自动编译，源码提交 ${GITHUB_SHA:0:8}" \
-          || gh release upload "$tag" out/* --clobber
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "$title" \
+            --notes "$note"
+          echo "已发布: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${tag}"
