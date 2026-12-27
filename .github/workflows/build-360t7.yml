@@ -2,13 +2,18 @@ name: Build 360T7
 
 # 触发方式: 仅手动
 #   Actions -> Build 360T7 -> Run workflow
-#   （可按需临时改设备 profile、追加 .config 片段）
-# 不会因 push / 定时自动编译，也不响应 tag 事件。
+#   在输入里选择要编译的源码分支（默认 openwrt-25.12-flowoffload-mtwifi）。
+#   build.sh / configs 始终取本工作流所在分支（默认分支）里的版本，
+#   目标分支只提供源码树，所以不必往新分支里再传一份脚本。
 on:
   workflow_dispatch:
     inputs:
+      branch:
+        description: '要编译的源码分支'
+        required: true
+        default: 'openwrt-25.12-flowoffload-mtwifi'
       device:
-        description: '设备 profile（360T7 = qihoo_360t7）'
+        description: '设备 profile（360T7 原 108M 分区 = qihoo_360t7；整盘 UBI = qihoo_360t7-ubi；旧 U-Boot = qihoo_360t7-legacy）'
         required: false
         default: 'qihoo_360t7'
       extra_config:
@@ -21,23 +26,36 @@ permissions:
 
 # 同一分支同时只跑一个构建；手动误点第二次时排队而不是取消正在跑的（避免白烧 1 小时）
 concurrency:
-  group: build-360t7-${{ github.ref }}
+  group: build-360t7-${{ github.event.inputs.branch || github.ref }}
   cancel-in-progress: false
 
 env:
+  BRANCH: ${{ github.event.inputs.branch || 'openwrt-25.12-flowoffload-mtwifi' }}
   DEVICE: ${{ github.event.inputs.device || 'qihoo_360t7' }}
   TZ: Asia/Shanghai
 
 jobs:
   build:
-    name: 编译 360T7 固件
+    name: 编译 360T7 (${{ github.event.inputs.branch || 'openwrt-25.12-flowoffload-mtwifi' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 350
 
     steps:
-      - name: 拉取源码
+      # 只取构建所需的 build.sh 与 configs，不拉整棵脚本分支的源码
+      - name: 拉取构建脚本（当前分支）
         uses: actions/checkout@v4
         with:
+          sparse-checkout: |
+            /build.sh
+            /configs/
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+
+      - name: 拉取待编译源码 (${{ env.BRANCH }})
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BRANCH }}
+          path: src
           fetch-depth: 1
 
       # GitHub 免费 runner 只有 ~14G 可用，整套编译要 20G+，先清掉用不上的预装环境
@@ -56,61 +74,77 @@ jobs:
             gcc-multilib g++-multilib libncurses-dev libssl-dev libelf-dev \
             python3-dev python3-pyelftools python3-setuptools rsync swig \
             unzip zlib1g-dev file wget zstd lld llvm bc cpio time ccache \
-            device-tree-compiler qemu-utils
+            device-tree-compiler qemu-utils autoconf automake autopoint binutils \
+            bzip2 cmake curl gperf haveged intltool libglib2.0-dev libmpfr-dev \
+            libpython3-dev libreadline-dev libtool libyaml-dev ninja-build patch \
+            pkgconf python3-pip python3-ply re2c scons squashfs-tools subversion \
+            texinfo uglifyjs xmlto vim
           # 这几个包在不同发行版里可能改名/缺失，装不上不影响主流程
           for p in ecj fastjar antlr3 upx-ucl xxd p7zip-full msmtp help2man \
-                   libltdl-dev libgmp-dev libmpc-dev; do
+                   libltdl-dev libgmp-dev libmpc-dev mkisofs ack asciidoc lrzsz \
+                   lib32gcc-s1 libc6-dev-i386; do
             sudo apt-get install -y -qq --no-install-recommends "$p" \
               || echo "可选包 $p 未安装，忽略"
           done
 
-      # OpenWrt 的 CCACHE_DIR 默认就是 $(TOPDIR)/.ccache，和这里的缓存路径一致
+      # OpenWrt 的 CCACHE_DIR 默认就是 $(TOPDIR)/.ccache；
+      # 源码现在检出在 src/ 下，所以缓存路径跟着变成 src/.ccache。
+      # 按 设备+分支 分开缓存，互不污染；restore-keys 兜底可复用同设备旧缓存。
       - name: 恢复 ccache 缓存
         uses: actions/cache@v4
         with:
           path: |
-            .ccache
+            src/.ccache
             ~/.ccache
-          key: ccache-${{ env.DEVICE }}-${{ github.run_id }}
+          key: ccache-${{ env.DEVICE }}-${{ env.BRANCH }}-${{ github.run_id }}
           restore-keys: |
+            ccache-${{ env.DEVICE }}-${{ env.BRANCH }}-
             ccache-${{ env.DEVICE }}-
 
       - name: 编译固件
         env:
+          SRC_DIR: src
+          OUT_DIR: out
+          EXTRA_CONFIG: configs/360t7.extra
           EXTRA_CONFIG_TEXT: ${{ github.event.inputs.extra_config }}
         run: bash ./build.sh
 
       - name: 上传构建产物（临时，15 天过期）
         uses: actions/upload-artifact@v4
         with:
-          name: immortalwrt-${{ env.DEVICE }}-${{ github.run_number }}
+          name: immortalwrt-${{ env.DEVICE }}-${{ env.BRANCH }}-${{ github.run_number }}
           path: out/*
           if-no-files-found: error
           retention-days: 15
 
       # 每次手动构建都新建一个独立的 Pre-release，不覆盖、不删除历史版本：
-      #   tag 形如 360t7-20261219-r13（日期 + 工作流运行序号）
+      #   tag 形如 360t7-openwrt-25.12-flowoffload-mtwifi-20261227-r13
+      #   （前缀 + 分支名 + 日期 + 工作流运行序号），标题/说明自动写上分支名
       #   旧版本一直保留在 Releases 列表里，可随时回刷
       - name: 发布 Pre-release（每次新建，保留旧版）
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="360t7-$(date '+%Y%m%d')-r${GITHUB_RUN_NUMBER}"
-          title="360T7 $(date '+%Y-%m-%d %H:%M') (构建 #${GITHUB_RUN_NUMBER})"
+          branch_slug="$(printf '%s' "$BRANCH" | tr '/ ' '--')"
+          src_sha="$(git -C src rev-parse HEAD)"
+          tag="360t7-${branch_slug}-$(date '+%Y%m%d')-r${GITHUB_RUN_NUMBER}"
+          title="360T7 ${BRANCH} $(date '+%Y-%m-%d %H:%M') (构建 #${GITHUB_RUN_NUMBER})"
           note="$(cat <<EOF
           手动触发构建，完成于 $(date '+%Y-%m-%d %H:%M') (北京时间)
+          分支: ${BRANCH}
           设备: ${DEVICE}
-          源码提交: ${GITHUB_SHA:0:8}
+          源码提交: ${src_sha:0:8}
 
-          刷机用 immortalwrt-mediatek-filogic-${DEVICE}-squashfs-sysupgrade.bin
-          （initramfs-kernel.bin 仅作临时内存系统/救砖验证，重启丢失）
+          产物为 25.12 分支时为 .itb 格式（sysupgrade.itb / recovery.itb）；
+          24.10 分支为 .bin 格式（squashfs-sysupgrade.bin / initramfs-kernel.bin）。
+          刷机前请看 sha256sums 校验；initramfs/recovery 仅作临时内存系统，重启丢失。
 
           校验: 见 SHA256SUMS.txt / sha256sums
           EOF
           )"
           gh release create "$tag" out/* \
             --prerelease \
-            --target "$GITHUB_SHA" \
+            --target "$src_sha" \
             --title "$title" \
             --notes "$note"
           echo "已发布: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${tag}"
