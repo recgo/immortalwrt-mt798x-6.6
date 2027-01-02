@@ -21,6 +21,7 @@
 #      MTWIFI_TARGET=mt7981        mtwifi 导入脚本参数（mt7981 / mt7986 / mt7986-ipa）
 #      EXTRA_CONFIG=...            追加的 config 片段（默认 脚本目录/configs/360t7.extra）
 #      EXTRA_CONFIG_TEXT="..."     追加的 config 片段文本（Actions 输入用）
+#      MTK_DL_BASE=...             补下载 MTK 闭源 tarball 的镜像目录（默认自动尝试同仓库/上游）
 #      JOBS=$(nproc)               并行度
 #      OUT_DIR=...                 固件收集目录（默认调用者目录下 out/）
 #      SKIP_DOWNLOAD=1             跳过 make download
@@ -39,6 +40,7 @@ MTWIFI_REF="${MTWIFI_REF:-mtwifi_config/7981.config}"
 MTWIFI_TARGET="${MTWIFI_TARGET:-mt7981}"
 EXTRA_CONFIG="${EXTRA_CONFIG:-$SCRIPT_DIR/configs/360t7.extra}"
 EXTRA_CONFIG_TEXT="${EXTRA_CONFIG_TEXT:-}"
+MTK_DL_BASE="${MTK_DL_BASE:-}"
 JOBS="${JOBS:-$(nproc)}"
 OUT_DIR="${OUT_DIR:-$CALLER_PWD/out}"
 SKIP_DOWNLOAD="${SKIP_DOWNLOAD:-0}"
@@ -221,6 +223,70 @@ EOF
 }
 
 # -----------------------------------------------------------------------------
+# 2.5 补齐 MTK 闭源源码包（mtwifi / 25.12 分支专用）
+#
+#    package/mtk 下绝大多数驱动源码是直接放在仓库里的，只有 applications/datconf
+#    例外：它只有 Makefile，源码在外部 tarball 里，而且 Makefile 既没写
+#    PKG_SOURCE_URL 也没写 PKG_HASH，新分支自己也没带 dl/ 目录。
+#    这种包 `make download` 什么都不会做且仍返回 0，直到编译阶段解包才报
+#      bzcat: .../dl/datconf-6bb733f7.tar.bz2: No such file or directory
+#    所以这里按 Makefile 的 PKG_NAME/PKG_REVISION 算出文件名，缺失时从同仓库的
+#    mt798x-mt799x-6.6-mtwifi 分支 dl/（或 padavanonly 上游的 dl/）取回。
+# -----------------------------------------------------------------------------
+ensure_mtk_sources() {
+    [ "$CONFIG_MODE" = "mtwifi" ] || return 0
+
+    local mk="package/mtk/applications/datconf/Makefile"
+    [ -f "$mk" ] || return 0
+
+    local name rev src
+    name="$(sed -n 's/^PKG_NAME:=//p' "$mk" | head -n1 | tr -d '\r ')"
+    rev="$(sed -n 's/^PKG_REVISION:=//p' "$mk" | head -n1 | tr -d '\r ')"
+    src="$(sed -n 's/^PKG_SOURCE:=//p' "$mk" | head -n1 | tr -d '\r ')"
+    [ -n "$src" ] || return 0
+    src="$(printf '%s' "$src" | sed -e "s/\$(PKG_NAME)/$name/g" -e "s/\$(PKG_REVISION)/$rev/g")"
+
+    mkdir -p dl
+    if [ -s "dl/$src" ]; then
+        log "MTK 闭源源码包已存在: dl/$src"
+        return 0
+    fi
+
+    local repo base ok=0
+    repo="${GITHUB_REPOSITORY:-recgo/immortalwrt-mt798x-6.6}"
+    log "补齐 MTK 闭源源码包: dl/$src"
+    for base in \
+        $MTK_DL_BASE \
+        "https://raw.githubusercontent.com/${repo}/mt798x-mt799x-6.6-mtwifi/dl" \
+        "https://raw.githubusercontent.com/padavanonly/immortalwrt-mt798x-6.6/mt798x-mt799x-6.6-mtwifi/dl" ; do
+        [ -n "$base" ] || continue
+        rm -f "dl/$src.part"
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL --retry 3 --connect-timeout 20 -o "dl/$src.part" "$base/$src" || true
+        elif command -v wget >/dev/null 2>&1; then
+            wget -q -T 30 -O "dl/$src.part" "$base/$src" || true
+        else
+            die "需要 curl 或 wget 才能补下载 $src"
+        fi
+        if [ -s "dl/$src.part" ]; then
+            mv -f "dl/$src.part" "dl/$src"
+            ok=1
+            log "已下载 $src <- $base"
+            break
+        fi
+        rm -f "dl/$src.part"
+        warn "从 $base 获取 $src 失败"
+    done
+
+    [ "$ok" = "1" ] || die "无法获取 dl/$src：可手动放入源码树 dl/ 目录，或用 MTK_DL_BASE 指定可用镜像"
+
+    if command -v bzip2 >/dev/null 2>&1; then
+        bzip2 -t "dl/$src" 2>/dev/null || die "dl/$src 校验失败（bz2 文件损坏）"
+    fi
+    ls -lh "dl/$src"
+}
+
+# -----------------------------------------------------------------------------
 # 3. 预下载源码包（失败重试；清掉 404 留下的错误页面）
 # -----------------------------------------------------------------------------
 download_sources() {
@@ -287,6 +353,7 @@ main() {
     check_env
     update_feeds
     prepare_config
+    ensure_mtk_sources
     download_sources
     build_image
     collect_artifacts
